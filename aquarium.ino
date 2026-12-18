@@ -7,13 +7,17 @@
 
 // Hardware: drive the LED strip through a suitable MOSFET or LED-strip driver.
 // Do not connect an LED strip directly to an ESP32 GPIO.
+constexpr bool ENABLE_LIGHT = true;
+constexpr bool ENABLE_FEEDER = true;
+static_assert(ENABLE_LIGHT || ENABLE_FEEDER, "Enable the light, feeder, or both.");
+
 constexpr uint8_t LED_PIN = 3;
 constexpr uint8_t MOTOR_PINS[] = {10, 7, 6, 5}; // ULN2003 IN1, IN2, IN3, IN4
 constexpr uint32_t MOTOR_STEP_INTERVAL_MS = 10; // about 3 RPM at 2048 steps/rev
 constexpr uint32_t MOTOR_PAUSE_MS = 500;
 constexpr uint32_t MOTOR_RELEASE_MS = 3000;
 constexpr uint16_t DEFAULT_FEED_STEPS = 66;
-constexpr bool TEST_MODE = true; // Set false after the empty-hopper test.
+constexpr bool TEST_MODE = false; // Set true only for an empty-hopper test.
 constexpr bool ENABLE_SHAKE = false; // Try true after the new carousel turns freely.
 constexpr uint32_t TEST_FEED_INTERVAL_MS = 30000;
 
@@ -67,7 +71,7 @@ let settingsLoaded=false;
 function duration(seconds){const h=Math.floor(seconds/3600),m=Math.floor(seconds%3600/60),s=seconds%60;return `${h}h ${m}m ${s}s`}
 async function refresh(){
  try{const r=await fetch('/status.json');if(!r.ok)throw Error(await r.text());
- const d=await r.json();statusEl.textContent=`${d.feeding?'Feeding now':d.active?'Automatic feeding on':'Automatic feeding off'}. ${d.testMode?'Test: every 30 seconds; light held on.':'Daily: 09:30 and 18:30 Oslo time.'} Last feed: ${d.hasFed?duration(d.sinceSeconds)+' ago':'none since startup'}. ${d.testMode&&d.active?'Next test feed: '+duration(d.nextSeconds)+'.':''}`;
+ const d=await r.json();statusEl.textContent=`${d.feeding?'Feeding now':d.active?'Automatic feeding on':'Automatic feeding off'}. ${d.testMode?'Test: feeding every 30 seconds.':'Daily: 09:30 and 18:30 Oslo time.'} Last feed: ${d.hasFed?duration(d.sinceSeconds)+' ago':'none since startup'}. ${d.testMode&&d.active?'Next test feed: '+duration(d.nextSeconds)+'.':''}`;
  if(!settingsLoaded){document.getElementById('steps').value=d.steps;settingsLoaded=true}
  }catch(e){statusEl.textContent=`Status unavailable: ${e.message}`}
 }
@@ -80,7 +84,7 @@ refresh();setInterval(refresh,8000);
 
 // Start conservatively. This is the maximum PWM level during the 09:00-18:00
 // period, not the percentage of the daytime period.
-constexpr uint8_t MAX_BRIGHTNESS_PERCENT = 30;
+constexpr uint8_t MAX_BRIGHTNESS_PERCENT = 20;
 
 constexpr uint32_t PWM_FREQUENCY_HZ = 1000;
 constexpr uint8_t PWM_RESOLUTION_BITS = 12;
@@ -469,25 +473,29 @@ void updateSchedule() {
 void setup() {
   Serial.begin(115200);
 
-  for (uint8_t pin : MOTOR_PINS) {
-    pinMode(pin, OUTPUT);
-  }
-  releaseMotor();
-  lastTestFeedMs = millis();
-  if (!TEST_MODE) {
-    if (feederPreferences.begin("feeder", false)) {
-      lastScheduledFeedKey = feederPreferences.getUInt("lastSlot", 0);
-    } else {
-      Serial.println("Could not open feeder storage; reboot may repeat a feed.");
+  if (ENABLE_FEEDER) {
+    for (uint8_t pin : MOTOR_PINS) {
+      pinMode(pin, OUTPUT);
+    }
+    releaseMotor();
+    lastTestFeedMs = millis();
+    if (!TEST_MODE) {
+      if (feederPreferences.begin("feeder", false)) {
+        lastScheduledFeedKey = feederPreferences.getUInt("lastSlot", 0);
+      } else {
+        Serial.println("Could not open feeder storage; reboot may repeat a feed.");
+      }
     }
   }
-  pwmReady = ledcAttach(LED_PIN, PWM_FREQUENCY_HZ, PWM_RESOLUTION_BITS);
-  if (!pwmReady) {
-    Serial.println("Could not attach PWM to GPIO 3.");
-    return;
-  }
 
-  applyDuty(TEST_MODE ? MAX_DUTY : 0);
+  if (ENABLE_LIGHT) {
+    pwmReady = ledcAttach(LED_PIN, PWM_FREQUENCY_HZ, PWM_RESOLUTION_BITS);
+    if (pwmReady) {
+      applyDuty(TEST_MODE ? MAX_DUTY : 0);
+    } else {
+      Serial.println("Could not attach PWM to GPIO 3.");
+    }
+  }
 
   if (!wifiCredentialsAreConfigured()) {
     Serial.println("Set WIFI_SSID and WIFI_PASSWORD before uploading.");
@@ -505,19 +513,25 @@ void setup() {
   configTzTime(TIME_ZONE, NTP_SERVER_1, NTP_SERVER_2);
   reportVisibleWiFiNetworks();
   beginWiFiConnection();
-  setupFeederServer();
+  if (ENABLE_FEEDER) {
+    setupFeederServer();
+  }
   Serial.println("Waiting for Wi-Fi/NTP time synchronization.");
 }
 
 void loop() {
-  server.handleClient();
+  if (ENABLE_FEEDER) {
+    server.handleClient();
+  }
   maintainWiFi();
 
   const uint32_t now = millis();
-  serviceMotor(now);
-  updateFeederSchedule(now);
+  if (ENABLE_FEEDER) {
+    serviceMotor(now);
+    updateFeederSchedule(now);
+  }
 
-  if (now - lastScheduleUpdateMs >= SCHEDULE_UPDATE_INTERVAL_MS) {
+  if (ENABLE_LIGHT && now - lastScheduleUpdateMs >= SCHEDULE_UPDATE_INTERVAL_MS) {
     lastScheduleUpdateMs = now;
     updateSchedule();
   }

@@ -1,31 +1,46 @@
-# Aquarium Light Controller
+# Aquarium Light and Feeder
 
-An ESP32-C3 Mini controller for a dimmable 12 V LED-strip aquarium light and
-a 28BYJ-48 fish feeder. Normal operation uses Oslo local time from NTP for
-both schedules; the light uses PWM through a MOSFET stage.
+One ESP32-C3 sketch can run an aquarium light, a fish feeder, or both. This
+repository documents our build; check the wiring and calibrate the feeder for
+your own hardware before relying on it. Normal schedules use Europe/Oslo time
+from NTP.
 
 ## Project files
 
-- [`aquarium.ino`](aquarium.ino) — firmware and light schedule.
-- [`aquarium-light.md`](aquarium-light.md) — hardware, wiring, pinouts, and power notes.
+- [`aquarium.ino`](aquarium.ino) — firmware for either or both devices.
+- [`aquarium-light.md`](aquarium-light.md) — light hardware and wiring.
+- [`feeder.md`](feeder.md) — feeder hardware, wiring, and calibration.
 - [`secrets.h.example`](secrets.h.example) — safe template for local Wi-Fi credentials.
 - `secrets.h` — local credentials; ignored by Git and must not be committed.
 - [`.gitignore`](.gitignore) — keeps `secrets.h` out of Git.
 
-## Current light schedule
+## Choose a build
 
-The firmware uses Europe/Oslo local time:
+Set these constants near the top of `aquarium.ino` before compiling:
+
+| Build | `ENABLE_LIGHT` | `ENABLE_FEEDER` |
+|---|---|---|
+| Light only | `true` | `false` |
+| Feeder only | `false` | `true` |
+| Both (this build) | `true` | `true` |
+
+The checked-in defaults enable both and set `TEST_MODE` to `false`. The light
+uses GPIO3; the feeder uses GPIO10, GPIO7, GPIO6, and GPIO5. Each hardware
+guide can be followed independently. Both schedules run on the ESP, so the
+Raspberry Pi and Home Assistant are optional.
+
+## Current light schedule
 
 | Time | Output |
 |---|---|
-| 09:00–10:00 | Gradual ramp from 0% to 30% PWM |
-| 10:00–18:00 | 30% PWM |
-| 18:00–19:00 | Gradual ramp from 30% to 0% PWM |
+| 09:00–10:00 | Gradual ramp from 0% to 20% PWM |
+| 10:00–18:00 | 20% PWM |
+| 18:00–19:00 | Gradual ramp from 20% to 0% PWM |
 | 19:00–09:00 | Off |
 
-`30%` is the maximum PWM duty cycle configured in the firmware. It is not a
-measurement of the light reaching the plants. The light stays off until the
-clock has successfully synchronized with NTP after startup.
+`20%` is the maximum PWM duty cycle configured in the firmware. It is not a
+measurement of the light reaching the plants. In normal mode, the light stays
+off until the clock has successfully synchronized with NTP after startup.
 
 ## Setup
 
@@ -77,53 +92,17 @@ This feeder is adapted from Rospakos's MakerWorld designs:
 - [30-Day ESP8266 Fish Feeder for aquarium](https://makerworld.com/en/models/1596873-30-day-esp8266-fish-feeder-for-aquarium)
 - [30-Day ESP8266 Fish Feeder V2](https://makerworld.com/en/models/2969208-30-day-esp8266-fish-feeder-v2#profileId-3329675)
 
-Connect the **5 V** 28BYJ-48 motor to its ULN2003 board. Connect ULN2003
-`+` and `-` directly to the buck converter's 5 V and ground outputs. Connect
-ULN2003 inputs to the ESP32-C3:
+With `ENABLE_FEEDER` enabled, the default schedule is **09:30 and 18:30
+Europe/Oslo time**, after NTP synchronization. The initial portion setting is
+66 full steps, which must be calibrated to the printed carousel. See
+[`feeder.md`](feeder.md) for wiring, the power jumper, web controls, and
+testing. `ENABLE_SHAKE` is currently `false`; its movement remains available
+for a lower-friction carousel.
 
-| ULN2003 | ESP32-C3 |
-|---|---|
-| IN1 | GPIO10 |
-| IN2 | GPIO7 |
-| IN3 | GPIO6 |
-| IN4 | GPIO5 |
-
-GPIO3 remains the light output. GPIO5–7 can be used as GPIOs, though they also
-serve the chip's external JTAG interface. No physical feed button is configured;
-the original sketch's `D5` pin label does not refer to GPIO5 on this board.
-
-The feeder page is at `http://<ESP-IP>/` after the existing Wi-Fi connection
-succeeds. Read the IP from the serial monitor. It supports feeding, pausing or
-starting automatic feeding, manual steps, and portion size. The default is
-66 steps per feed. Portion changes are held in memory and return to 66 after
-restart.
-
-`TEST_MODE` near the top of `aquarium.ino` is currently `true`. In this
-mode the light stays on at the existing 30% maximum and the feeder starts a
-cycle every 30 seconds. Test with the hopper empty. At 66 main steps per cycle,
-a nominal 2048-step motor revolution takes about 31 cycles (about 15.5 minutes).
-`ENABLE_SHAKE` is currently `false` because the original carousel resisted
-the small back-and-forth movement. Set it to `true` after confirming the new
-carousel turns freely if you want to try that movement again. Use **Stop automatic
-feeding** on the page to halt further test cycles.
-
-After testing, set `TEST_MODE` to `false`, compile, and upload again. Normal
-mode restores the existing light schedule and feeds at **09:30 and 18:30
-Europe/Oslo time**. Both schedules use the ESP's NTP-synchronized clock. The
-feeder does not start a scheduled cycle until that clock is valid. Each daily
-feed slot is recorded in ESP storage before the motor starts, so a reboot in
-the same minute will not dispense a second portion. A power outage spanning
-the scheduled minute will miss that feed; there is no catch-up cycle.
-
-There is no separate `FishFeeder` hotspot or SPIFFS upload. The page is served
-from the sketch itself. Anyone on the same local network who can reach the
-ESP's IP can control the feeder, so keep this on a trusted network.
-
-Before relying on it, check the buck output at 5.0 V with a meter while the
-motor is running, and check that the 12 V PSU and buck have enough capacity for
-the light, ESP, and motor together. A motor voltage dip can reboot the ESP.
-Test the carousel direction and portion with
-the hopper empty first. GPIO outputs do not power the motor directly.
+For an empty-hopper test, set `TEST_MODE` to `true`: the light, if enabled,
+stays at its configured 20% maximum and the feeder, if enabled, cycles every
+30 seconds. Set `TEST_MODE` back to `false` before loading food or using the
+daily schedules.
 
 ## Security
 
