@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <ArduinoOTA.h>
 #include <time.h>
 #include "secrets.h"
 
@@ -16,7 +17,7 @@ constexpr uint8_t MOTOR_PINS[] = {10, 7, 6, 5}; // ULN2003 IN1, IN2, IN3, IN4
 constexpr uint32_t MOTOR_STEP_INTERVAL_MS = 10; // about 3 RPM at 2048 steps/rev
 constexpr uint32_t MOTOR_PAUSE_MS = 500;
 constexpr uint32_t MOTOR_RELEASE_MS = 3000;
-constexpr uint16_t DEFAULT_FEED_STEPS = 66;
+constexpr uint16_t DEFAULT_FEED_STEPS = 64;
 constexpr bool TEST_MODE = false; // Set true only for an empty-hopper test.
 constexpr bool ENABLE_SHAKE = false; // Try true after the new carousel turns freely.
 constexpr uint32_t TEST_FEED_INTERVAL_MS = 30000;
@@ -28,6 +29,9 @@ bool autoFeedEnabled = true;
 uint32_t lastFeedMs = 0;
 uint32_t lastTestFeedMs = 0;
 uint32_t lastScheduledFeedKey = 0;
+bool skipNextFeed = false;
+bool feederStorageReady = false;
+bool otaReady = false;
 bool hasFed = false;
 uint32_t lastMotorStepMs = 0;
 uint32_t motorReleaseMs = 0;
@@ -53,6 +57,8 @@ input{width:5rem}fieldset{margin:1rem 0}#message{min-height:1.5rem}
 <p id="status" aria-live="polite">Loading status…</p>
 <p id="message" role="status"></p>
 <button onclick="action('/feed')">Feed now</button>
+<button onclick="action('/skip')">Skip next automatic feed</button>
+<button onclick="action('/unskip')">Cancel skip</button>
 <button onclick="action('/start')">Start automatic feeding</button>
 <button onclick="action('/stop')">Stop automatic feeding</button>
 <fieldset><legend>Manual steps</legend>
@@ -71,7 +77,7 @@ let settingsLoaded=false;
 function duration(seconds){const h=Math.floor(seconds/3600),m=Math.floor(seconds%3600/60),s=seconds%60;return `${h}h ${m}m ${s}s`}
 async function refresh(){
  try{const r=await fetch('/status.json');if(!r.ok)throw Error(await r.text());
- const d=await r.json();statusEl.textContent=`${d.feeding?'Feeding now':d.active?'Automatic feeding on':'Automatic feeding off'}. ${d.testMode?'Test: feeding every 30 seconds.':'Daily: 09:30 and 18:30 Oslo time.'} Last feed: ${d.hasFed?duration(d.sinceSeconds)+' ago':'none since startup'}. ${d.testMode&&d.active?'Next test feed: '+duration(d.nextSeconds)+'.':''}`;
+ const d=await r.json();statusEl.textContent=`${d.feeding?'Feeding now':d.active?'Automatic feeding on':'Automatic feeding off'}. ${d.testMode?'Test: feeding every 30 seconds.':'Next slot: '+d.nextSlot+'.'} Clock: ${d.clockReady?'synced':'waiting for Wi-Fi/NTP'}. ${d.skipNext?'Next automatic feed will be skipped.':''} Last feed: ${d.hasFed?duration(d.sinceSeconds)+' ago':'none since startup'}. ${d.testMode&&d.active?'Next test feed: '+duration(d.nextSeconds)+'.':''}`;
  if(!settingsLoaded){document.getElementById('steps').value=d.steps;settingsLoaded=true}
  }catch(e){statusEl.textContent=`Status unavailable: ${e.message}`}
 }
@@ -215,8 +221,34 @@ bool parseNumber(const String &value, uint32_t maximum, uint32_t *number) {
   return true;
 }
 
+bool setSkipNextFeed(bool skip) {
+  if (!feederStorageReady || feederPreferences.putBool("skipNext", skip) != 1) {
+    return false;
+  }
+  skipNextFeed = skip;
+  return true;
+}
+
+String nextScheduledSlot(time_t wallTime) {
+  if (wallTime < MIN_VALID_EPOCH) {
+    return "waiting for clock";
+  }
+  struct tm localTime;
+  localtime_r(&wallTime, &localTime);
+  const int minuteOfDay = localTime.tm_hour * 60 + localTime.tm_min;
+  if (minuteOfDay < 9 * 60 + 30) {
+    return "today 09:30";
+  }
+  if (minuteOfDay < 18 * 60 + 30) {
+    return "today 18:30";
+  }
+  return "tomorrow 09:30";
+}
+
 void sendStatus() {
   const uint32_t now = millis();
+  time_t wallTime;
+  time(&wallTime);
   const uint32_t elapsedMs = now - lastTestFeedMs;
   const uint32_t nextSeconds =
       elapsedMs >= TEST_FEED_INTERVAL_MS ? 0 :
@@ -230,6 +262,11 @@ void sendStatus() {
   json += ",\"sinceSeconds\":" + String(hasFed ? (now - lastFeedMs) / 1000 : 0);
   json += ",\"testMode\":";
   json += TEST_MODE ? "true" : "false";
+  json += ",\"clockReady\":";
+  json += wallTime >= MIN_VALID_EPOCH ? "true" : "false";
+  json += ",\"skipNext\":";
+  json += skipNextFeed ? "true" : "false";
+  json += ",\"nextSlot\":\"" + nextScheduledSlot(wallTime) + "\"";
   json += ",\"nextSeconds\":" + String(nextSeconds);
   json += ",\"steps\":" + String(feedSteps) + "}";
   server.send(200, "application/json", json);
@@ -245,8 +282,26 @@ void setupFeederServer() {
       server.send(409, "text/plain", "Motor is busy");
       return;
     }
+    if (!setSkipNextFeed(true)) {
+      server.send(503, "text/plain", "Could not save skip; feed not started");
+      return;
+    }
     beginFeed();
-    server.send(200, "text/plain", "Feeding started");
+    server.send(200, "text/plain", "Feeding started; next automatic feed skipped");
+  });
+  server.on("/skip", HTTP_POST, []() {
+    if (!setSkipNextFeed(true)) {
+      server.send(503, "text/plain", "Could not save skip");
+      return;
+    }
+    server.send(200, "text/plain", "Next automatic feed will be skipped");
+  });
+  server.on("/unskip", HTTP_POST, []() {
+    if (!setSkipNextFeed(false)) {
+      server.send(503, "text/plain", "Could not cancel skip");
+      return;
+    }
+    server.send(200, "text/plain", "Skip cancelled");
   });
   server.on("/start", HTTP_POST, []() {
     autoFeedEnabled = true;
@@ -279,6 +334,10 @@ void setupFeederServer() {
     server.send(200, "text/plain", "Portion saved until restart");
   });
   server.on("/reset", HTTP_POST, []() {
+    if (!setSkipNextFeed(false)) {
+      server.send(503, "text/plain", "Could not reset skip");
+      return;
+    }
     feedSteps = DEFAULT_FEED_STEPS;
     autoFeedEnabled = true;
     lastTestFeedMs = millis();
@@ -335,7 +394,15 @@ void updateFeederSchedule(uint32_t now) {
 
   if (TEST_MODE) {
     if (now - lastTestFeedMs >= TEST_FEED_INTERVAL_MS) {
-      beginFeed();
+      if (skipNextFeed) {
+        if (setSkipNextFeed(false)) {
+          lastTestFeedMs = now;
+        } else {
+          Serial.println("Could not consume skip; test feed remains paused.");
+        }
+      } else {
+        beginFeed();
+      }
     }
     return;
   }
@@ -364,7 +431,13 @@ void updateFeederSchedule(uint32_t now) {
     Serial.println("Could not save feed slot; reboot may repeat this portion.");
   }
   lastScheduledFeedKey = feedKey;
-  beginFeed();
+  if (skipNextFeed) {
+    if (!setSkipNextFeed(false)) {
+      Serial.println("Could not clear skipped feed; check storage.");
+    }
+  } else {
+    beginFeed();
+  }
 }
 
 void applyDuty(uint32_t duty) {
@@ -418,6 +491,34 @@ void reportVisibleWiFiNetworks() {
 void beginWiFiConnection() {
   Serial.println("Starting Wi-Fi connection.");
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+}
+
+void startOTA() {
+  if (otaReady || WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+  if (strlen(OTA_PASSWORD) < 12 ||
+      strcmp(OTA_PASSWORD, "YOUR_UNIQUE_OTA_PASSWORD") == 0) {
+    Serial.println("Set a unique OTA_PASSWORD in secrets.h to enable OTA.");
+    return;
+  }
+  ArduinoOTA.setHostname("aquarium-esp32c3");
+  ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() {
+    if (ENABLE_FEEDER) {
+      releaseMotor();
+      motorBusy = false;
+      feedInProgress = false;
+    }
+    Serial.println("OTA update started.");
+  });
+  ArduinoOTA.onEnd([]() { Serial.println("OTA update finished."); });
+  ArduinoOTA.onError([](ota_error_t error) {
+    Serial.printf("OTA update error: %u\n", error);
+  });
+  ArduinoOTA.begin();
+  otaReady = true;
+  Serial.println("OTA ready on the local network.");
 }
 
 void maintainWiFi() {
@@ -479,12 +580,12 @@ void setup() {
     }
     releaseMotor();
     lastTestFeedMs = millis();
-    if (!TEST_MODE) {
-      if (feederPreferences.begin("feeder", false)) {
-        lastScheduledFeedKey = feederPreferences.getUInt("lastSlot", 0);
-      } else {
-        Serial.println("Could not open feeder storage; reboot may repeat a feed.");
-      }
+    feederStorageReady = feederPreferences.begin("feeder", false);
+    if (feederStorageReady) {
+      lastScheduledFeedKey = feederPreferences.getUInt("lastSlot", 0);
+      skipNextFeed = feederPreferences.getBool("skipNext", false);
+    } else {
+      Serial.println("Could not open feeder storage; scheduled feeds may repeat after reboot.");
     }
   }
 
@@ -524,6 +625,10 @@ void loop() {
     server.handleClient();
   }
   maintainWiFi();
+  startOTA();
+  if (otaReady && WiFi.status() == WL_CONNECTED) {
+    ArduinoOTA.handle();
+  }
 
   const uint32_t now = millis();
   if (ENABLE_FEEDER) {

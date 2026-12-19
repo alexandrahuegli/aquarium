@@ -47,10 +47,12 @@ off until the clock has successfully synchronized with NTP after startup.
 The commands below assume that `arduino-cli` and the ESP32 board package are
 already installed.
 
-1. Create the local credentials file and edit the placeholders:
+1. Create the local credentials file and edit the Wi-Fi and unique OTA password
+   placeholders. Keep your existing `secrets.h` if you already configured it;
+   add `OTA_PASSWORD` from the example instead of overwriting your Wi-Fi details.
 
    ```sh
-   cp secrets.h.example secrets.h
+   cp -n secrets.h.example secrets.h
    ```
 
 2. Compile the sketch:
@@ -85,6 +87,11 @@ already installed.
    monitoring. Stop the monitor before uploading, because both commands need
    exclusive access to `/dev/ttyACM0`.
 
+The first upload must use USB. Once the ESP connects to Wi-Fi, its feeder page
+is at `http://<ESP-IP>/` and password-protected Arduino OTA is available on
+the local network. See [the feeder guide](feeder.md) for controls and Home
+Assistant examples. Keep the default partition scheme for OTA updates.
+
 ## Fish feeder
 
 This feeder is adapted from Rospakos's MakerWorld designs:
@@ -94,10 +101,10 @@ This feeder is adapted from Rospakos's MakerWorld designs:
 
 With `ENABLE_FEEDER` enabled, the default schedule is **09:30 and 18:30
 Europe/Oslo time**, after NTP synchronization. The initial portion setting is
-66 full steps, which must be calibrated to the printed carousel. See
-[`feeder.md`](feeder.md) for wiring, the power jumper, web controls, and
-testing. `ENABLE_SHAKE` is currently `false`; its movement remains available
-for a lower-friction carousel.
+64 full steps for our 32-compartment carousel, which must be calibrated for
+your print and motor. See [`feeder.md`](feeder.md) for wiring, the power jumper,
+web controls, and testing. `ENABLE_SHAKE` is currently `false`; its movement
+remains available for a lower-friction carousel.
 
 For an empty-hopper test, set `TEST_MODE` to `true`: the light, if enabled,
 stays at its configured 20% maximum and the feeder, if enabled, cycles every
